@@ -1,6 +1,6 @@
 # deepseek-search
 
-基于 [DeepSeek 网页搜索与抓取 API](https://api-docs.deepseek.com/zh-cn/guides/search) 与 [联网工具（服务端深度思考搜索）](https://api-docs.deepseek.com/zh-cn/guides/web_tools) 的 Claude / pi skill。提供四件事：实时网页搜索、网页正文抓取、多步深度思考搜索（服务端自主检索并带引用作答）、峰谷计费时段判断。内置「先摘要、按需精读、证据不足再升级」的检索流程。
+基于 [DeepSeek 网页搜索与图片搜索 API](https://api-docs.deepseek.com/zh-cn/guides/search) 与 [联网工具（服务端深度思考搜索）](https://api-docs.deepseek.com/zh-cn/guides/web_tools) 的 Claude / pi skill。提供五件事：实时网页搜索、以文搜图/以图搜图、网页正文抓取、多步深度思考搜索（服务端自主检索并带引用作答）、峰谷计费时段判断。内置「先摘要、按需精读、证据不足再升级」的检索流程。
 
 ## 文件结构
 
@@ -36,6 +36,15 @@ bash scripts/deepseek-search.sh search "DeepSeek V4 发布" --count 5 --min-scor
 # 带上用户原问题，让搜索服务更懂意图
 bash scripts/deepseek-search.sh search "模型 定价" --ori-question "DeepSeek API 现在多少钱" --count 8
 
+# 以文搜图（按描述找图片）
+bash scripts/deepseek-search.sh search "DeepSeek V4 发布海报" --type text_to_image --count 8
+
+# 以图搜图（URL / 本地文件 / Base64 三选一，可带辅助文本与裁剪区域）
+bash scripts/deepseek-search.sh search "同风格海报" --type image_to_image \
+  --image-url "https://example.com/a.png" --count 8
+bash scripts/deepseek-search.sh search --type image_to_image --image-file ./a.jpg \
+  --region 0.1,0.1,0.9,0.9
+
 # 抓取网页正文（可一次多个，自动截断 + 缓存）
 bash scripts/deepseek-search.sh fetch "https://example.com/a" "https://example.com/b" --max-chars 8000
 
@@ -54,6 +63,10 @@ bash scripts/deepseek-deep-think.sh "对比埃菲尔铁塔和东京塔哪个更�
 
 # 等价写法
 bash scripts/deepseek-search.sh deep-think "同一问题"
+
+# 带图提问（服务端按图搜索，kind=deep_image_search）
+bash scripts/deepseek-deep-think.sh "这张图是什么？按图查找出处" --image-url "https://example.com/a.png"
+bash scripts/deepseek-deep-think.sh "识别并核实这张图" --image-file ./a.jpg --summary
 
 # 结构化输出 / 多一行检索轨迹 / 诊断视图
 bash scripts/deepseek-deep-think.sh "问题" --json
@@ -90,6 +103,25 @@ bash scripts/deepseek-peak.sh --at "2026-11-23 10:30"   # 假设时刻，便于�
 | `--after` / `--before` | 限定发布日期 |
 
 也可以直接在 query 里写 `site:`、`lang:`、`after:` 等原生操作符。
+
+### 图片搜索（以文搜图 / 以图搜图）
+
+`search` 的 `--type` 支持 `text`（默认）、`text_to_image`、`image_to_image`，共用 `/v1/tools/search` 与计费（¥0.005/次、100 QPS）；结果在文本搜索字段基础上多出 `image` 对象，默认显示 `IMG:` 行。
+
+| flag | 作用 |
+| --- | --- |
+| `--type text_to_image` | 以文搜图，`query` 必填 |
+| `--type image_to_image` | 以图搜图，`query` 可选（辅助文本），必须提供查询图 |
+| `--image-url URL` | 查询图片地址（http/https，≤8192 字符） |
+| `--image-base64 B64` | 查询图片纯标准 Base64（不接受 `data:` 前缀，解码后 ≤32 MiB） |
+| `--image-file PATH` | 本地图片路径，自动转 Base64（JPEG/PNG/GIF/WebP，≤32 MiB） |
+| `--region XMIN,YMIN,XMAX,YMAX` | 只搜索查询图指定区域（相对坐标 0~1，默认整图） |
+| `--image-link url\|thumbnail\|origin\|none` | 主图链接来源（默认 `url`=DeepSeek 临时原图链接，7 天有效、无需 Key、不计费；`origin`=原站图；`none` 省 token） |
+
+- `site:` / `lang:` / `--after` 等文本搜索语法仅 `type=text` 支持，图片搜索传了会直接报错。
+- `--need-content` 时图片搜索 `content` 是文字/图片分段数组；`--budget` 只约束摘要，图片链接较长，上下文紧时用 `--image-link none`。
+- `deep-think` 也支持 `--image-url` / `--image-base64` / `--image-file`：用户消息带图时服务端按图搜索（`kind=image_search` / `deep_image_search`，`queries` 为空，结果带 `image_url`），默认输出仍只有 `answer` + `citations`；`--dry-run` 会遮蔽 Base64。
+- 图片外链 7 天有效，过期返回 `410`；`originurl` 不保证可访问。查询图无效或命中 `Content Exists Risk` 返回 `400`（不重试）；`503` 图片预处理繁忙已自动退避。
 
 ### 本地后处理（改进建议 步骤2）
 
@@ -180,6 +212,7 @@ bash scripts/deepseek-deep-think.sh "<一个可独立表述的检索目标>" [�
 | `--max-answer-chars N` | 回答正文上限（0=不限） |
 | `--thinking-chars N` | `--verbose` 时每步思考保留字符数，默认 120 |
 | `--max-tokens N` | 输出上限（`responses` 映射为 `max_output_tokens`；0=不传） |
+| `--image-url` / `--image-base64` / `--image-file` | 查询图片三选一（服务端可按图搜索，`kind=image_search`/`deep_image_search`） |
 | `--history FILE` / `--save-history FILE` | 读取 / 写回 skill 私有状态（默认 `.cache/deep-think/history.json`） |
 | `--log [FILE]` | 追加 JSONL 日志（默认 `.cache/deep-think/deep-think.log.jsonl`） |
 | `--dump-raw [FILE]` | 保存接口原始响应 / SSE 事件到 `.cache/deep-think/raw/` |
@@ -202,7 +235,7 @@ bash scripts/deepseek-deep-think.sh "<一个可独立表述的检索目标>" [�
 - 思考强度三协议传参位置不同（官方 `guides/thinking_mode`）：`chat` → 顶层 `reasoning_effort`；`messages` → `output_config.effort`；`responses` → `reasoning.effort`。
 - `tools` 只声明一个 `deepseek_web_search`（Messages 协议带 `name`）。
 - **不发送** `tool_choice`、`allowed_domains`、`blocked_domains`、`user_location`、`web_search_options`、`response_format`、`logprobs`。
-- 服务端最多约 20 次工具调用（`search` / `open_page` / `find_in_page`）。
+- 服务端最多约 20 次工具调用（`search` / `open_page` / `find_in_page`；带图时另有 `image_search` / `deep_image_search`，`queries` 为空、结果带 `image_url`）。
 
 ### 计费与时段
 
@@ -279,8 +312,8 @@ bash scripts/deepseek-search.sh peak                   # 等价写法
 ## 自测
 
 ```bash
-python3 scripts/selftest.py             # 95 个离线用例：去重/过滤/排序/截断/摘录/缓存/重试
-python3 scripts/selftest_deep_think.py  # 76 个离线用例：三协议解析/流式累积/视图/请求体/错误映射/状态往返
+python3 scripts/selftest.py             # 110 个离线用例：去重/过滤/排序/截断/摘录/缓存/重试/图片搜索
+python3 scripts/selftest_deep_think.py  # 93 个离线用例：三协议解析/流式累积/视图/请求体/图片输入/错误映射/状态往返
 python3 scripts/selftest_peak.py        # 22 个离线用例：峰谷判定/下次切换/节假日/JSON/退出码
 ```
 
@@ -288,7 +321,7 @@ python3 scripts/selftest_peak.py        # 22 个离线用例：峰谷判定/下�
 
 - Search 与 Fetch 均为只读请求；408/429/5xx 自动退避重试（遵守 `Retry-After`）。`deep-think` 只在建连阶段重试，已开始收流后不重试（避免重复生成与重复计费）。
 - `rerank_score ≥ 1.5` 为优质结果，`authority ≥ 3` 为极权威来源。
-- 计费按「成功请求次数」（Search / Fetch 各 5 元 / 1000 次），与 `count` 无关：一次多拿结果更省钱。
+- 计费按「成功请求次数」（Search 文本与图片搜索 / Fetch 各 5 元 / 1000 次），与 `count` 无关：一次多拿结果更省钱；文本与图片搜索共用账号 100 QPS。
 - `deep-think` 的服务端搜索/抓取不计费，只付模型 token；`server_tool_use` 计数仅作观测。
 - 模型 token 分峰谷：工作日 09:00–12:00 / 14:00–18:00（北京时间）为高峰，其余时段半价；`deepseek-peak.sh` 可直接判断。
 - 字段/语法/错误码/QPS 以[官方文档](https://api-docs.deepseek.com/zh-cn/guides/search)与[联网工具文档](https://api-docs.deepseek.com/zh-cn/guides/web_tools)为准（代码里不做静态副本，避免过期）。

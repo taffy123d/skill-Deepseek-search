@@ -14,6 +14,8 @@
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -24,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1/tools").rstrip("/")
 
@@ -34,8 +36,14 @@ EXIT_API = 2
 EXIT_PARTIAL = 3
 
 MAX_QUERY_CHARS = 128
+MAX_IMAGE_QUERY_CHARS = 10000
 MAX_ORI_QUESTION_CHARS = 128
 MAX_URL_CHARS = 8192
+MAX_IMAGE_URL_CHARS = 8192
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_REQUEST_BYTES = 48 * 1024 * 1024
+SEARCH_TYPES = ("text", "text_to_image", "image_to_image")
+BASE64_STD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 GOOD_SCORE = 1.5      # rerank_score >= 1.5 为优质结果（官方定义）
 MIN_SUMMARY_CHARS = 120  # 预算分配时，低于该长度的摘要份额视为“不够用”，直接省略
@@ -130,7 +138,12 @@ def error_message(body):
 
 def describe_error(status, message, kind="api"):
     if status == 400:
-        head = "请求参数不合法"
+        if "Content Exists Risk" in message:
+            head = "输入或查询图片未通过内容审核（Content Exists Risk）"
+        elif "image" in message.lower():
+            head = "查询图片无法获取、无效或格式不受支持（仅 JPEG/PNG/GIF/WebP，单图 ≤32 MiB）"
+        else:
+            head = "请求参数不合法"
     elif status == 401:
         head = "API Key 缺失或无效（检查 DeepSeek_API_Key）"
     elif status == 402:
@@ -146,9 +159,11 @@ def describe_error(status, message, kind="api"):
     elif status == 408:
         head = "读取请求体超时（已重试 3 次）"
     elif status == 413:
-        head = "请求体超过大小限制"
+        head = "请求体超过大小限制（48 MiB；换更小的查询图片或用 --region 裁剪）"
     elif status == 429:
         head = "触发 QPS 限流（已重试 3 次，稍后再试或减小并发）"
+    elif status == 503:
+        head = "图片预处理服务繁忙，请稍后重试（已重试 3 次）"
     elif 500 <= status <= 599:
         head = "服务端错误 HTTP %s（已重试 3 次）" % status
     else:
@@ -527,6 +542,10 @@ def clean_items(items):
         copy["title"] = clean_title(item.get("title"))
         copy["summary"] = clean_summary(item.get("summary") or "", item.get("title"))
         copy["snippet"] = clean_summary(item.get("snippet") or "")
+        if isinstance(copy.get("image"), dict):
+            img = dict(copy["image"])
+            img["image_alt"] = clean_title(img.get("image_alt"))
+            copy["image"] = img
         out.append(copy)
     return out
 
@@ -552,7 +571,53 @@ def item_meta(item):
     return " · ".join(parts)
 
 
-def format_search_text(items, max_summary, max_content, compact=True, budget=0, budget_stats=None):
+def format_content(content):
+    """文本搜索 content 是字符串，图片搜索是文字/图片分段数组，统一成可展示文本。"""
+    if isinstance(content, list):
+        lines = []
+        for seg in content:
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("type") == "image":
+                url = seg.get("img_url") or ""
+                alt = clean_title(seg.get("img_alt"))
+                lines.append("[图片] %s %s" % (alt, url) if alt else "[图片] %s" % url)
+            elif seg.get("type") == "text":
+                lines.append(seg.get("text") or "")
+            else:
+                lines.append(str(seg))
+        return "\n".join(lines).strip()
+    return (content or "").strip() if isinstance(content, str) else ""
+
+
+IMAGE_LINK_KEYS = {"url": "url", "thumbnail": "thumbnail_url", "origin": "originurl"}
+
+
+def image_display_line(item, full=False, image_link="url"):
+    """图片搜索结果的主图链接（临时链接 7 天有效，无需 API Key；originurl 不保证可访问）。"""
+    img = item.get("image")
+    if not isinstance(img, dict):
+        return ""
+    alt = clean_title(img.get("image_alt"))
+    if full:
+        parts = []
+        for label, key in (("IMG", "url"), ("Thumb", "thumbnail_url"), ("Origin", "originurl")):
+            if img.get(key):
+                parts.append("%s: %s" % (label, img[key]))
+        if alt:
+            parts.append("Alt: %s" % alt)
+        return "    ".join(parts)
+    if image_link == "none":
+        return ""
+    key = IMAGE_LINK_KEYS.get(image_link, "url")
+    link = img.get(key) or img.get("url") or img.get("thumbnail_url") or img.get("originurl")
+    if not link:
+        return ""
+    return "IMG: %s%s" % (link, ("  (%s)" % alt) if alt else "")
+
+
+def format_search_text(items, max_summary, max_content, compact=True, budget=0, budget_stats=None,
+                       image_link="url"):
     """compact：标题行带元信息 + URL 行 + 摘要正文（默认，省 token）。
     full：四行定宽标签（--full-meta，人读友好）。
     budget > 0 时按排名分配总字符预算，统计写入 budget_stats。"""
@@ -592,10 +657,9 @@ def format_search_text(items, max_summary, max_content, compact=True, budget=0, 
                 summary = "[摘要按 --budget 省略，原 %d 字]" % len(summary)
             elif allowed < len(summary):
                 summary = summary[:allowed].rstrip() + "…[原文 %d 字]" % len(summary)
-        content = (item.get("content") or "").strip()
+        content = format_content(item.get("content"))
         score = item.get("rerank_score")
         authority = item.get("authority")
-
 
         if compact:
             meta = item_meta(item)
@@ -603,6 +667,9 @@ def format_search_text(items, max_summary, max_content, compact=True, budget=0, 
             if meta:
                 head += "  (%s)" % meta
             lines = [head, "    %s" % display_url(item.get("url") or "")]
+            img_line = image_display_line(item, image_link=image_link)
+            if img_line:
+                lines.append("    " + img_line)
             if summary:
                 lines.append("")
                 lines.append(summary)
@@ -617,6 +684,9 @@ def format_search_text(items, max_summary, max_content, compact=True, budget=0, 
             ("[%d] %s" % (idx, title)),
             ("    URL:       %s" % display_url(item.get("url") or "")),
         ]
+        img_line = image_display_line(item, full=True)
+        if img_line:
+            lines.append("    IMG:       " + img_line)
         lines.append(
             "    Source:    %s  |  date: %s  |  score: %s  |  authority: %s"
             % (
@@ -722,6 +792,106 @@ def cache_write(path, url, title, content):
 
 
 # --------------------------------------------------------------------------- #
+# 图片输入（以文搜图 / 以图搜图）
+# --------------------------------------------------------------------------- #
+def detect_image_mime(data):
+    """按文件实际内容识别 JPEG / PNG / GIF / WebP，返回 MIME；不支持则报错。"""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise UsageError("不支持的图片格式：仅支持 JPEG、PNG、GIF、WebP（按文件内容判断）")
+
+
+def normalize_base64(value):
+    """校验纯标准 Base64（不接受 data: 前缀），解码后检查大小与格式。"""
+    b64 = (value or "").strip()
+    if not b64 or b64.startswith("data:"):
+        raise UsageError("--image-base64 需要纯标准 Base64，不接受 data: 前缀")
+    if not BASE64_STD_RE.match(b64):
+        raise UsageError("--image-base64 不是合法的标准 Base64 字符串")
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise UsageError("--image-base64 解码失败：%s" % exc)
+    if not raw:
+        raise UsageError("--image-base64 解码后为空")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise UsageError("查询图片超过 %d MiB（%d 字节）" % (MAX_IMAGE_BYTES // 1024 // 1024, len(raw)))
+    detect_image_mime(raw)
+    return b64
+
+
+def build_region(value):
+    """解析 --region x_min,y_min,x_max,y_max（相对坐标 0~1）。"""
+    parts = [p.strip() for p in (value or "").split(",")]
+    if len(parts) != 4:
+        raise UsageError("--region 需要 4 个逗号分隔的数字：x_min,y_min,x_max,y_max")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        raise UsageError("--region 必须是数字：x_min,y_min,x_max,y_max")
+    for name, v in zip(("x_min", "y_min", "x_max", "y_max"), nums):
+        if not 0 <= v <= 1:
+            raise UsageError("--region 的 %s 必须在 0~1 之间（收到 %s）" % (name, v))
+    if nums[2] <= nums[0] or nums[3] <= nums[1]:
+        raise UsageError("--region 要求 x_max > x_min 且 y_max > y_min")
+    return dict(zip(("x_min", "y_min", "x_max", "y_max"), nums))
+
+
+def build_image(args):
+    """构造 image_to_image 的 image 对象：url / base64 二选一，可选 region。"""
+    sources = [
+        name
+        for name, val in (
+            ("--image-url", args.image_url),
+            ("--image-base64", args.image_base64),
+            ("--image-file", args.image_file),
+        )
+        if val
+    ]
+    if len(sources) > 1:
+        raise UsageError("查询图片只能指定一个来源（%s），不能同时传" % " / ".join(sources))
+    if not sources:
+        raise UsageError("image_to_image 必须指定查询图片：--image-url / --image-base64 / --image-file")
+
+    image = {}
+    if args.image_url:
+        url = args.image_url.strip()
+        if len(url) > MAX_IMAGE_URL_CHARS:
+            raise UsageError("--image-url 超过 %d 个字符" % MAX_IMAGE_URL_CHARS)
+        if any(ch.isspace() for ch in url):
+            raise UsageError("--image-url 不能包含空白字符")
+        if not re.match(r"^https?://", url, re.I):
+            raise UsageError("--image-url 必须以 http:// 或 https:// 开头")
+        authority = url.split("://", 1)[1].split("/", 1)[0]
+        if not authority or "@" in authority:
+            raise UsageError("--image-url 必须包含 host 且不能携带用户名/密码")
+        image["url"] = url
+    elif args.image_base64:
+        image["base64"] = normalize_base64(args.image_base64)
+    else:
+        path = args.image_file
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(MAX_IMAGE_BYTES + 1)
+        except OSError as exc:
+            raise UsageError("无法读取查询图片 %s：%s" % (path, exc))
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise UsageError("查询图片超过 %d MiB：%s" % (MAX_IMAGE_BYTES // 1024 // 1024, path))
+        detect_image_mime(raw)
+        image["base64"] = base64.b64encode(raw).decode("ascii")
+
+    if args.region:
+        image["region"] = build_region(args.region)
+    return image
+
+
+# --------------------------------------------------------------------------- #
 # search
 # --------------------------------------------------------------------------- #
 def build_query(args):
@@ -770,37 +940,75 @@ def _range_float(name, value, lo, hi):
     return v
 
 
-def run_search(args):
-    query = build_query(args)
-    if not query.strip():
-        raise UsageError("query 不能为空")
-    if len(query) > MAX_QUERY_CHARS:
-        raise UsageError(
-            "最终 query 超过 %d 个字符（当前 %d）：%s" % (MAX_QUERY_CHARS, len(query), query)
-        )
+TEXT_OPERATOR_FLAGS = (
+    "site", "exclude_site", "exclude", "phrase", "exclude_phrase", "lang", "after", "before"
+)
+
+
+def build_search_payload(args):
+    """按 type 构造 /v1/tools/search 请求体（text / text_to_image / image_to_image）。"""
+    search_type = args.type
+    if search_type == "text":
+        query = build_query(args)
+        if not query.strip():
+            raise UsageError("query 不能为空")
+        if len(query) > MAX_QUERY_CHARS:
+            raise UsageError(
+                "最终 query 超过 %d 个字符（当前 %d）：%s" % (MAX_QUERY_CHARS, len(query), query)
+            )
+    else:
+        for flag in TEXT_OPERATOR_FLAGS:
+            if getattr(args, flag, None):
+                raise UsageError("搜索语法 --%s 仅适用于 --type text" % flag.replace("_", "-"))
+        query = (args.query or "").strip()
+        if search_type == "text_to_image":
+            if not query:
+                raise UsageError("text_to_image 需要搜索词")
+            if args.image_url or args.image_base64 or args.image_file or args.region:
+                raise UsageError("--image-* / --region 仅适用于 --type image_to_image")
+        if len(query) > MAX_IMAGE_QUERY_CHARS:
+            raise UsageError("query 超过 %d 个字符" % MAX_IMAGE_QUERY_CHARS)
 
     count = _range_int("--count", args.count, 1, 50)
+    if args.ori_question and len(args.ori_question) > MAX_ORI_QUESTION_CHARS:
+        raise UsageError("--ori-question 超过 %d 个字符" % MAX_ORI_QUESTION_CHARS)
+
+    payload = {"type": search_type, "count": count, "need_content": bool(args.need_content)}
+    if query:
+        payload["query"] = query
+    if args.ori_question:
+        payload["ori_question"] = args.ori_question
+    if args.localization:
+        payload["localization"] = args.localization
+    if search_type == "image_to_image":
+        payload["image"] = build_image(args)
+
+    body_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    if body_size > MAX_REQUEST_BYTES:
+        raise UsageError("请求体超过 %d MiB（当前 %.1f MiB）；换更小的图片或用 --region 裁剪" % (
+            MAX_REQUEST_BYTES // 1024 // 1024, body_size / 1024.0 / 1024.0
+        ))
+    return payload
+
+
+def run_search(args):
     min_score = _range_float("--min-score", args.min_score, 0, 3)
     min_authority = _range_int("--min-authority", args.min_authority, -2, 4)
     limit = _range_int("--limit", args.limit, 0, 50)
     max_summary = _range_int("--max-summary", args.max_summary, 0, 100000)
     max_content = _range_int("--max-content", args.max_content, 0, 1000000)
     budget = _range_int("--budget", args.budget, 0, 10000000)
-    if args.ori_question and len(args.ori_question) > MAX_ORI_QUESTION_CHARS:
-        raise UsageError("--ori-question 超过 %d 个字符" % MAX_ORI_QUESTION_CHARS)
-
-    payload = {"query": query, "count": count, "need_content": bool(args.need_content)}
-    if args.ori_question:
-        payload["ori_question"] = args.ori_question
-    if args.localization:
-        payload["localization"] = args.localization
+    payload = build_search_payload(args)
+    query = payload.get("query", "")
+    count = int(payload["count"])
 
     if args.dry_run:
         dump_json({"endpoint": BASE_URL + "/search", "payload": payload})
         return EXIT_OK
 
     api_key = resolve_key(args.key_file)
-    data = api_post("search", payload, args.timeout or 30, api_key)
+    timeout = args.timeout or (60 if args.type != "text" else 30)
+    data = api_post("search", payload, timeout, api_key)
     results = data.get("results") or []
     if not isinstance(results, list):
         raise ApiError(200, "响应缺少 results 数组")
@@ -843,6 +1051,7 @@ def run_search(args):
                 compact=not args.full_meta,
                 budget=budget,
                 budget_stats=budget_stats,
+                image_link=args.image_link,
             )
         )
         if budget_stats:
@@ -1064,10 +1273,16 @@ EPILOG = """\
   2) 摘要足够 -> 直接回答；不够 -> 挑最多 3 条 URL 一次抓原文：
      deepseek-search.sh fetch "URL1" "URL2" --max-chars 8000 --keywords "关键词1,关键词2"
 
+图片搜索（type=text_to_image / image_to_image，结果与文本搜索同结构 + image 字段）：
+  deepseek-search.sh search "海报 参考图" --type text_to_image --count 8
+  deepseek-search.sh search "同风格海报" --type image_to_image --image-url "https://.../a.png"
+  deepseek-search.sh search --type image_to_image --image-file ./a.jpg --region 0.1,0.1,0.9,0.9
+
 退出码：0 成功 / 1 参数或配置错误 / 2 接口或网络错误 / 3 部分 URL 失败（其余成功）
 
-计费：Search 与 Fetch 分开计费，均按“成功请求次数”收费（5 元 / 1000 次），
+计费：Search（文本与图片搜索）与 Fetch 分开计费，均按“成功请求次数”收费（5 元 / 1000 次），
       无结果或失败不计费；count 大小不影响单价 -> 尽量一次多拿结果、少发请求。
+      图片搜索与文本搜索共用账号 100 QPS 额度；图片临时链接有效期 7 天。
 """
 
 
@@ -1102,7 +1317,7 @@ class _Parser(argparse.ArgumentParser):
 def build_parser():
     parser = _Parser(
         prog="deepseek-search",
-        description="DeepSeek 网页搜索 / 网页抓取 CLI（面向 LLM Agent：先摘要、按需精读、少调用省 token）",
+        description="DeepSeek 网页搜索 / 图片搜索 / 网页抓取 CLI（面向 LLM Agent：先摘要、按需精读、少调用省 token）",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1112,8 +1327,8 @@ def build_parser():
     # ---- search ----
     sp = sub.add_parser(
         "search",
-        help="搜索网页（返回精简候选摘要）",
-        description="搜索网页，默认只返回摘要（need_content=false），并在本地去重/过滤/重排。",
+        help="搜索网页或图片（返回精简候选摘要 + 图片链接）",
+        description="搜索网页或图片，默认只返回摘要（need_content=false/[]），并在本地去重/过滤/重排。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 示例：
@@ -1121,9 +1336,27 @@ def build_parser():
       --min-score 1.5 --sort authority
   search "模型" --site github.com --site huggingface.co --after 2025
   search "定价" --phrase "API 定价" --exclude-phrase "招聘" --lang zh,en
+
+  search "发布海报" --type text_to_image --count 8          # 以文搜图
+  search "同风格" --type image_to_image --image-url "https://.../a.png"
+  search --type image_to_image --image-file ./a.jpg --region 0.1,0.1,0.9,0.9
 """,
     )
-    sp.add_argument("query", help="搜索词（1~128 字符，可直接写 site:/lang:/after: 等语法）")
+    sp.add_argument("query", nargs="?", default="",
+                    help="搜索词（text 必填 1~128 字符；text_to_image 必填；image_to_image 可选辅助文本）")
+    t = sp.add_argument_group("搜索类型与图片输入")
+    t.add_argument("--type", default="text", choices=SEARCH_TYPES,
+                   help="text=网页（默认）；text_to_image=以文搜图；image_to_image=以图搜图")
+    t.add_argument("--image-url", default=None, metavar="URL",
+                   help="查询图片地址（image_to_image，≤8192 字符，http/https）")
+    t.add_argument("--image-base64", default=None, metavar="B64",
+                   help="查询图片纯标准 Base64（不接受 data: 前缀，解码后 ≤32 MiB）")
+    t.add_argument("--image-file", default=None, metavar="PATH",
+                   help="本地图片路径，自动转 base64（JPEG/PNG/GIF/WebP，≤32 MiB）")
+    t.add_argument("--region", default=None, metavar="XMIN,YMIN,XMAX,YMAX",
+                   help="只搜索查询图片中的指定区域（相对坐标 0~1，默认整图）")
+    t.add_argument("--image-link", default="url", choices=["url", "thumbnail", "origin", "none"],
+                   help="图片结果展示哪条图片链接（默认 url=DeepSeek 临时原图链接，7 天有效；none=省 token）")
     sp.add_argument("--count", default=10, help="返回条数 1~50（默认 10；只改条数不改价格）")
     sp.add_argument("--ori-question", default=None, help="用户原始问题（1~128 字符），帮助理解搜索意图")
     sp.add_argument("--localization", default=None, help="用于本地化的 IP 地址（一般不用）")

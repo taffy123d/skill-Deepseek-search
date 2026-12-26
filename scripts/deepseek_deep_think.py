@@ -27,6 +27,8 @@
 """
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import re
@@ -35,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API_BASE = os.environ.get("DEEPSEEK_API_BASE", "https://api.deepseek.com").rstrip("/")
@@ -49,6 +51,10 @@ PROTOCOLS = {
 
 DEFAULT_MODEL = "deepseek-flash"
 WEB_SEARCH_TOOL = "deepseek_web_search"
+
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_URL_CHARS = 8192
+BASE64_STD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 # 思考强度：官方映射 low/high/max（默认 high）。low 更早收敛、更省 token，
 # 代价是复杂问题的推理深度下降。三协议传参位置不同，见 build_payload()。
@@ -99,7 +105,7 @@ ERROR_HINTS = (
     ),
     (
         "Content Exists Risk",
-        "输入命中内容审核（Content Exists Risk）：换个问法或去掉敏感内容",
+        "输入或查询图片命中内容审核（Content Exists Risk）：换个问法或去掉敏感内容",
     ),
 )
 
@@ -237,6 +243,121 @@ def append_log(path, record):
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as exc:
         warn("日志写入失败（忽略）：%s" % exc)
+
+
+# --------------------------------------------------------------------------- #
+# 图片输入（服务端联网工具会按图搜索：kind=image_search / deep_image_search）
+# --------------------------------------------------------------------------- #
+def detect_image_mime(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise UsageError("不支持的图片格式：仅支持 JPEG、PNG、GIF、WebP（按文件内容判断）")
+
+
+def normalize_base64(value):
+    b64 = (value or "").strip()
+    if not b64 or b64.startswith("data:"):
+        raise UsageError("--image-base64 需要纯标准 Base64，不接受 data: 前缀")
+    if not BASE64_STD_RE.match(b64):
+        raise UsageError("--image-base64 不是合法的标准 Base64 字符串")
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise UsageError("--image-base64 解码失败：%s" % exc)
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise UsageError("查询图片为空或超过 %d MiB" % (MAX_IMAGE_BYTES // 1024 // 1024))
+    return b64, detect_image_mime(raw)
+
+
+def build_image_input(args):
+    """返回 None 或 {"url":..., "b64":..., "mime":...}（三协议共用）。"""
+    sources = [
+        name
+        for name, val in (
+            ("--image-url", args.image_url),
+            ("--image-base64", args.image_base64),
+            ("--image-file", args.image_file),
+        )
+        if val
+    ]
+    if len(sources) > 1:
+        raise UsageError("查询图片只能指定一个来源（%s），不能同时传" % " / ".join(sources))
+    if not sources:
+        return None
+
+    if args.image_url:
+        url = args.image_url.strip()
+        if len(url) > MAX_IMAGE_URL_CHARS:
+            raise UsageError("--image-url 超过 %d 个字符" % MAX_IMAGE_URL_CHARS)
+        if any(ch.isspace() for ch in url):
+            raise UsageError("--image-url 不能包含空白字符")
+        if not re.match(r"^https?://", url, re.I):
+            raise UsageError("--image-url 必须以 http:// 或 https:// 开头")
+        authority = url.split("://", 1)[1].split("/", 1)[0]
+        if not authority or "@" in authority:
+            raise UsageError("--image-url 必须包含 host 且不能携带用户名/密码")
+        return {"url": url}
+
+    if args.image_base64:
+        b64, mime = normalize_base64(args.image_base64)
+        return {"b64": b64, "mime": mime}
+
+    try:
+        with open(args.image_file, "rb") as fh:
+            raw = fh.read(MAX_IMAGE_BYTES + 1)
+    except OSError as exc:
+        raise UsageError("无法读取查询图片 %s：%s" % (args.image_file, exc))
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise UsageError("查询图片超过 %d MiB：%s" % (MAX_IMAGE_BYTES // 1024 // 1024, args.image_file))
+    return {"b64": base64.b64encode(raw).decode("ascii"), "mime": detect_image_mime(raw)}
+
+
+def user_content(question, image, protocol):
+    """无图时保持纯字符串（兼容历史 payload）；有图时按协议构造多模态 content 数组。"""
+    if not image:
+        return question
+    if "url" in image:
+        ref = image["url"]
+    else:
+        ref = "data:%s;base64,%s" % (image["mime"], image["b64"])
+    if protocol == "chat":
+        return [
+            {"type": "text", "text": question},
+            {"type": "image_url", "image_url": {"url": ref}},
+        ]
+    if protocol == "messages":
+        source = (
+            {"type": "url", "url": image["url"]}
+            if "url" in image
+            else {"type": "base64", "media_type": image["mime"], "data": image["b64"]}
+        )
+        return [
+            {"type": "text", "text": question},
+            {"type": "image", "source": source},
+        ]
+    if protocol == "responses":
+        return [
+            {"type": "input_text", "text": question},
+            {"type": "input_image", "image_url": ref},
+        ]
+    raise UsageError("未知协议：%s" % protocol)
+
+
+def mask_b64(obj):
+    """--dry-run 时不把整段 Base64 打进终端/上下文。"""
+    if isinstance(obj, dict):
+        return {k: mask_b64(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [mask_b64(v) for v in obj]
+    if isinstance(obj, str) and len(obj) > 200 and ("base64," in obj or BASE64_STD_RE.match(obj)):
+        return "<BASE64 len=%d>" % len(obj)
+    return obj
 
 
 # --------------------------------------------------------------------------- #
@@ -1077,13 +1198,19 @@ def normalize_citations(citations, max_citations):
 
 def trace_summary(steps):
     counts = {"search": 0, "open_page": 0, "find_in_page": 0, "read_link": 0}
+    image_searches = 0
     for step in steps or []:
         action = step.get("action")
-        if action in counts:
+        # 图片搜索的 action.type 同为 search，靠 kind 区分（queries 为空）
+        if step.get("kind") in ("image_search", "deep_image_search"):
+            image_searches += 1
+        elif action in counts:
             counts[action] += 1
     parts = []
     if counts["search"]:
         parts.append("搜索%d次" % counts["search"])
+    if image_searches:
+        parts.append("图片搜索%d次" % image_searches)
     if counts["open_page"]:
         parts.append("打开%d页" % counts["open_page"])
     if counts["find_in_page"]:
@@ -1134,7 +1261,7 @@ def tool_trace(steps):
             entry["url"] = step["url"]
         if step.get("pattern"):
             entry["pattern"] = step["pattern"]
-        if step.get("action") == "search":
+        if step.get("action") == "search" or step.get("kind") in ("image_search", "deep_image_search"):
             entry["result_count"] = step.get("result_count", 0)
         if step.get("status") and step.get("status") != "completed":
             entry["status"] = step["status"]
@@ -1228,12 +1355,9 @@ def save_history(path, protocol, model, items):
     write_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
-def build_items(history, question, protocol):
+def build_items(history, question, protocol, image=None):
     items = list(history or [])
-    if protocol == "responses":
-        items.append({"role": "user", "content": question})
-    else:
-        items.append({"role": "user", "content": question})
+    items.append({"role": "user", "content": user_content(question, image, protocol)})
     return items
 
 
@@ -1308,7 +1432,8 @@ def run(args):
             "历史状态是 %s 协议写的，当前 --protocol 是 %s：状态文件与协议绑定，"
             "请用同一协议继续（或换一个新的状态文件）" % (history_meta["protocol"], args.protocol)
         )
-    items = build_items(history, question, args.protocol)
+    image = build_image_input(args)
+    items = build_items(history, question, args.protocol, image)
     payload = build_payload(
         args.protocol, args.model, items, args.stream, args.max_tokens, args.effort, args.converge
     )
@@ -1320,7 +1445,7 @@ def run(args):
                 "endpoint": url,
                 "protocol": args.protocol,
                 "headers": masked_headers(build_headers(args.protocol, "***", args.stream)),
-                "payload": payload,
+                "payload": mask_b64(payload),
             }
         )
         return EXIT_OK
@@ -1415,6 +1540,10 @@ EPILOG = """\
         先跑 deepseek-peak.sh 看时段，不急的活排到空闲时段。
       问题越模糊步数越多、越贵；先用 --dry-run 看请求体。
 
+图片输入（服务端按图搜索 kind=image_search / deep_image_search，结果带 image_url）：
+  deepseek-deep-think.sh "找出同款海报并核对出处" --image-url "https://.../a.png"
+  deepseek-deep-think.sh "识别这张图并查证" --image-file ./a.jpg --summary
+
 退出码：0 成功 / 1 参数或配置错误 / 2 接口或网络错误
 """
 
@@ -1449,6 +1578,14 @@ def build_parser():
     )
     g.add_argument("--converge", action="store_true", help="加一段软收敛提示（够用即停、连续无新信息就收尾）")
     g.add_argument("--max-tokens", type=int, default=0, help="输出上限（responses 协议映射为 max_output_tokens；0=不传）")
+
+    i = parser.add_argument_group("图片输入（三选一；用户消息带图时服务端可按图搜索）")
+    i.add_argument("--image-url", default=None, metavar="URL",
+                   help="查询图片地址（≤8192 字符，http/https）")
+    i.add_argument("--image-base64", default=None, metavar="B64",
+                   help="查询图片纯标准 Base64（不接受 data: 前缀，≤32 MiB）")
+    i.add_argument("--image-file", default=None, metavar="PATH",
+                   help="本地图片路径，自动转 base64（JPEG/PNG/GIF/WebP，≤32 MiB）")
 
     v = parser.add_argument_group("输出视图")
     group = v.add_mutually_exclusive_group()

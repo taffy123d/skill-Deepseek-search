@@ -777,5 +777,164 @@ class TestKeyResolution(unittest.TestCase):
             ds.resolve_key("/nonexistent/DeepSeek_API_Key")
 
 
+# --------------------------------------------------------------------------- #
+# 图片搜索（以文搜图 / 以图搜图）
+# --------------------------------------------------------------------------- #
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 20
+
+
+def image_item(url="https://a.com/post", img_url="https://img.deepseek.com/x", key="url"):
+    item = make_item(url, score=2.2, authority=2)
+    item["content"] = [
+        {"type": "text", "text": "正文片段"},
+        {"type": "image", "img_url": "https://img.example.com/1.png", "img_alt": "配图"},
+    ]
+    item["image"] = {
+        "originurl": "https://origin.example.com/1.png",
+        "image_alt": " Alternate Title ",
+        "url": img_url,
+        "thumbnail_url": "https://img.deepseek.com/thumb",
+    }
+    return item
+
+
+class TestImageInput(unittest.TestCase):
+    def test_detect_mime_by_content(self):
+        self.assertEqual(ds.detect_image_mime(JPEG_BYTES), "image/jpeg")
+        self.assertEqual(ds.detect_image_mime(PNG_BYTES), "image/png")
+        self.assertEqual(ds.detect_image_mime(b"GIF89a" + b"\x00" * 10), "image/gif")
+        self.assertEqual(ds.detect_image_mime(b"RIFF" + b"\x00" * 4 + b"WEBP" + b"\x00" * 4), "image/webp")
+        with self.assertRaises(ds.UsageError):
+            ds.detect_image_mime(b"not an image")
+
+    def test_base64_validation(self):
+        import base64
+        b64 = base64.b64encode(PNG_BYTES).decode("ascii")
+        self.assertEqual(ds.normalize_base64(b64), b64)
+        with self.assertRaises(ds.UsageError):
+            ds.normalize_base64("data:image/png;base64," + b64)
+        with self.assertRaises(ds.UsageError):
+            ds.normalize_base64("!!!not-base64!!!")
+        with self.assertRaises(ds.UsageError):
+            ds.normalize_base64(base64.b64encode(b"no magic").decode("ascii"))
+
+    def test_region_validation(self):
+        self.assertEqual(
+            ds.build_region("0.1,0.2,0.9,0.8"),
+            {"x_min": 0.1, "y_min": 0.2, "x_max": 0.9, "y_max": 0.8},
+        )
+        for bad in ("0.1,0.2", "-0.1,0,1,1", "0.9,0,0.1,1", "a,b,c,d"):
+            with self.assertRaises(ds.UsageError):
+                ds.build_region(bad)
+
+    def test_build_image_url_base64_file(self):
+        import base64
+        import tempfile
+        def ns(**kw):
+            base = dict(image_url=None, image_base64=None, image_file=None, region=None)
+            base.update(kw)
+            return argparse.Namespace(**base)
+        self.assertEqual(ds.build_image(ns(image_url="https://a.com/x.png")), {"url": "https://a.com/x.png"})
+        b64 = base64.b64encode(PNG_BYTES).decode("ascii")
+        self.assertEqual(ds.build_image(ns(image_base64=b64)), {"base64": b64})
+        with tempfile.NamedTemporaryFile(suffix=".png") as fh:
+            fh.write(PNG_BYTES)
+            fh.flush()
+            img = ds.build_image(ns(image_file=fh.name, region="0,0,1,1"))
+            self.assertEqual(img["base64"], b64)
+            self.assertEqual(img["region"], {"x_min": 0.0, "y_min": 0.0, "x_max": 1.0, "y_max": 1.0})
+        with self.assertRaises(ds.UsageError):
+            ds.build_image(ns())
+        with self.assertRaises(ds.UsageError):
+            ds.build_image(ns(image_url="https://a.com/x.png", image_base64=b64))
+        with self.assertRaises(ds.UsageError):
+            ds.build_image(ns(image_url="ftp://a.com/x.png"))
+        with self.assertRaises(ds.UsageError):
+            ds.build_image(ns(image_url="https://u:p@a.com/x.png"))
+
+
+class TestImageSearchPayload(unittest.TestCase):
+    def _args(self, **kw):
+        base = dict(
+            query="", type="text", count=10, need_content=False, ori_question=None, localization=None,
+            site=None, exclude_site=None, exclude=None, phrase=None, exclude_phrase=None,
+            lang=None, after=None, before=None,
+            image_url=None, image_base64=None, image_file=None, region=None,
+        )
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_text_to_image_payload(self):
+        payload = ds.build_search_payload(self._args(query="发布海报", type="text_to_image", count=8))
+        self.assertEqual(payload, {"type": "text_to_image", "query": "发布海报", "count": 8, "need_content": False})
+
+    def test_image_to_image_payload_optional_query(self):
+        payload = ds.build_search_payload(
+            self._args(type="image_to_image", image_url="https://a.com/x.png", region="0.1,0.1,0.9,0.9")
+        )
+        self.assertEqual(payload["type"], "image_to_image")
+        self.assertNotIn("query", payload)
+        self.assertEqual(payload["image"]["url"], "https://a.com/x.png")
+        self.assertEqual(payload["image"]["region"]["x_max"], 0.9)
+
+    def test_image_types_reject_text_operators(self):
+        with self.assertRaises(ds.UsageError):
+            ds.build_search_payload(self._args(query="海报", type="text_to_image", site=["a.com"]))
+        with self.assertRaises(ds.UsageError):
+            ds.build_search_payload(self._args(type="image_to_image", image_url="https://a.com/x.png", after="2025"))
+
+    def test_text_to_image_rejects_image_input(self):
+        with self.assertRaises(ds.UsageError):
+            ds.build_search_payload(self._args(query="海报", type="text_to_image", image_url="https://a.com/x.png"))
+
+    def test_text_search_still_caps_query_at_128(self):
+        with self.assertRaises(ds.UsageError):
+            ds.build_search_payload(self._args(query="x" * 129, type="text"))
+
+
+class TestImageResultFormatting(unittest.TestCase):
+    def test_format_content_array(self):
+        text = ds.format_content(image_item()["content"])
+        self.assertIn("正文片段", text)
+        self.assertIn("[图片] 配图 https://img.example.com/1.png", text)
+
+    def test_image_link_modes(self):
+        item = image_item()
+        self.assertIn("https://img.deepseek.com/x", ds.image_display_line(item))
+        self.assertIn("https://img.deepseek.com/thumb", ds.image_display_line(item, image_link="thumbnail"))
+        self.assertIn("https://origin.example.com/1.png", ds.image_display_line(item, image_link="origin"))
+        self.assertEqual(ds.image_display_line(item, image_link="none"), "")
+        self.assertIn("Origin:", ds.image_display_line(item, full=True))
+
+    def test_format_search_text_with_image_results(self):
+        out = ds.format_search_text([image_item()], 100, 100, image_link="origin")
+        self.assertIn("IMG: https://origin.example.com/1.png", out)
+        self.assertIn("[Content]", out)
+
+    def test_json_preserves_image_field(self):
+        code, out, _, calls = run_cli(
+            ["search", "海报", "--type", "text_to_image", "--json"],
+            {"results": [image_item()]},
+        )
+        self.assertEqual(code, ds.EXIT_OK)
+        self.assertEqual(calls[0][1]["type"], "text_to_image")
+        obj = json.loads(out)
+        self.assertEqual(obj["results"][0]["image"]["image_alt"], "Alternate Title")
+
+    def test_human_output_with_image_link_none(self):
+        code, out, _, _ = run_cli(
+            ["search", "海报", "--type", "text_to_image", "--image-link", "none"],
+            {"results": [image_item()]},
+        )
+        self.assertEqual(code, ds.EXIT_OK)
+        self.assertNotIn("IMG:", out)
+
+    def test_image_error_hints(self):
+        self.assertIn("内容审核", ds.describe_error(400, "Content Exists Risk"))
+        self.assertIn("查询图片无法获取", ds.describe_error(400, "invalid image format"))
+        self.assertIn("图片预处理服务繁忙", ds.describe_error(503, "busy"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

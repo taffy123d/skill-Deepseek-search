@@ -1208,5 +1208,134 @@ class TestDefaultViewIsSilent(unittest.TestCase):
         self.assertIn("内容审核", errbuf)
 
 
+# --------------------------------------------------------------------------- #
+# 图片输入与图片搜索轨迹（kind=image_search / deep_image_search）
+# --------------------------------------------------------------------------- #
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
+
+
+class TestImageInput(unittest.TestCase):
+    def _args(self, **kw):
+        base = dict(image_url=None, image_base64=None, image_file=None)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_no_image_returns_none(self):
+        self.assertIsNone(dt.build_image_input(self._args()))
+
+    def test_url_and_base64(self):
+        import base64
+        b64 = base64.b64encode(PNG_BYTES).decode("ascii")
+        self.assertEqual(
+            dt.build_image_input(self._args(image_url="https://a.com/x.png")),
+            {"url": "https://a.com/x.png"},
+        )
+        self.assertEqual(
+            dt.build_image_input(self._args(image_base64=b64)),
+            {"b64": b64, "mime": "image/png"},
+        )
+        with self.assertRaises(dt.UsageError):
+            dt.build_image_input(self._args(image_url="https://a.com/x.png", image_base64=b64))
+        with self.assertRaises(dt.UsageError):
+            dt.build_image_input(self._args(image_url="ftp://a.com/x.png"))
+        with self.assertRaises(dt.UsageError):
+            dt.build_image_input(self._args(image_base64="data:image/png;base64," + b64))
+
+    def test_file_input(self):
+        import base64
+        with tempfile.NamedTemporaryFile(suffix=".png") as fh:
+            fh.write(PNG_BYTES)
+            fh.flush()
+            img = dt.build_image_input(self._args(image_file=fh.name))
+            self.assertEqual(img["b64"], base64.b64encode(PNG_BYTES).decode("ascii"))
+            self.assertEqual(img["mime"], "image/png")
+
+    def test_user_content_per_protocol(self):
+        url = {"url": "https://a.com/x.png"}
+        self.assertEqual(
+            dt.user_content("q", url, "chat"),
+            [{"type": "text", "text": "q"}, {"type": "image_url", "image_url": {"url": "https://a.com/x.png"}}],
+        )
+        self.assertEqual(
+            dt.user_content("q", url, "messages"),
+            [{"type": "text", "text": "q"}, {"type": "image", "source": {"type": "url", "url": "https://a.com/x.png"}}],
+        )
+        self.assertEqual(
+            dt.user_content("q", url, "responses"),
+            [{"type": "input_text", "text": "q"}, {"type": "input_image", "image_url": "https://a.com/x.png"}],
+        )
+        b64 = {"b64": "QUJD", "mime": "image/jpeg"}
+        self.assertEqual(
+            dt.user_content("q", b64, "messages")[1],
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}},
+        )
+        self.assertEqual(
+            dt.user_content("q", b64, "chat")[1],
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+        )
+        self.assertEqual(dt.user_content("q", None, "chat"), "q")
+
+    def test_build_items_attaches_image_only_to_last_user_message(self):
+        items = dt.build_items([{"role": "user", "content": "prev"}], "q", "chat", {"url": "https://a.com/x.png"})
+        self.assertEqual(items[0], {"role": "user", "content": "prev"})
+        self.assertIsInstance(items[1]["content"], list)
+
+    def test_mask_b64(self):
+        data = "data:image/png;base64," + "A" * 400
+        payload = {"data": data, "url": "https://a.com/x.png"}
+        masked = dt.mask_b64(payload)
+        self.assertEqual(masked["data"], "<BASE64 len=%d>" % len(data))
+        self.assertEqual(masked["url"], "https://a.com/x.png")
+
+    def test_dry_run_with_image_does_not_leak_base64(self):
+        import base64
+        b64 = base64.b64encode(PNG_BYTES * 20).decode("ascii")
+        with mock.patch.object(dt, "resolve_key", lambda *a, **k: "KEY"):
+            out, errbuf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errbuf):
+                code = dt.main(["问题", "--image-base64", b64, "--dry-run"])
+        self.assertEqual(code, dt.EXIT_OK)
+        self.assertIn("<BASE64 len=", out.getvalue())
+        self.assertNotIn(b64, out.getvalue())
+
+
+class TestImageSearchTrace(unittest.TestCase):
+    def test_trace_summary_counts_image_search_separately(self):
+        steps = [
+            {"action": "search", "kind": "deep_image_search", "result_count": 4},
+            {"action": "search", "kind": "deep_search", "result_count": 3},
+            {"action": "open_page", "kind": "deep_search"},
+        ]
+        self.assertEqual(dt.trace_summary(steps), "搜索1次，图片搜索1次，打开1页")
+
+    def test_tool_trace_includes_image_result_count(self):
+        steps = [{"action": "search", "kind": "image_search", "result_count": 5}]
+        self.assertEqual(dt.tool_trace(steps)[0]["result_count"], 5)
+
+    def test_chat_parser_keeps_image_search_kind(self):
+        obj = {
+            "choices": [{
+                "message": {
+                    "content": "答案",
+                    "server_tool_calls": [{
+                        "index": 0,
+                        "calls": [{
+                            "index": 0,
+                            "type": "deepseek_web_search",
+                            "kind": "deep_image_search",
+                            "action": {"type": "search", "queries": []},
+                            "status": "completed",
+                            "sources": [{"type": "url", "url": "https://e.com/a"}],
+                        }],
+                    }],
+                },
+                "finish_reason": "stop",
+            }]
+        }
+        result = dt.parse_chat(obj)
+        self.assertEqual(result.steps[0]["kind"], "deep_image_search")
+        self.assertEqual(result.steps[0]["result_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

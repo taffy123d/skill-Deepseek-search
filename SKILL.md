@@ -1,9 +1,9 @@
 ---
 name: deepseek-search
-description: 使用 DeepSeek 搜索引擎做实时网页搜索、把网页抓成 Markdown，或做多步深度思考搜索（服务端自主搜索/打开网页/页内查找并带引用作答）。当用户需要联网查最新资讯/时效信息、核实事实、找一手来源、精读某个网页正文，或需要多跳查证、交叉验证、综述对比时使用。
+description: 使用 DeepSeek 搜索引擎做实时网页搜索、以文搜图/以图搜图、把网页抓成 Markdown，或做多步深度思考搜索（服务端自主搜索/打开网页/页内查找并带引用作答）。当用户需要联网查最新资讯/时效信息、核实事实、找一手来源、精读某个网页正文、按描述找图片或按图片找同款/出处，或需要多跳查证、交叉验证、综述对比时使用。
 ---
 
-# DeepSeek 搜索 / 抓取 / 深度思考搜索
+# DeepSeek 搜索 / 抓取 / 图片搜索 / 深度思考搜索
 
 三条命令，一个原则：**先最省，证据不够再升级**。
 
@@ -21,17 +21,19 @@ description: 使用 DeepSeek 搜索引擎做实时网页搜索、把网页抓成
 | `no_search` | 无事实性需求、不涉时效、答案已在上下文（问候、改写、纯分析） | 直接回答，**不联网**（唯一省 100% 的选项） |
 | `only_search` | 单点短事实 / 封闭式问题；**请求前就能写出最终 query**；答案大概率在摘要里 | `search --count 8 --min-score 1.5`；摘要够就答，不 fetch |
 | `search_and_fetch_once` | 摘要不够但有明确缺口（原文/定义/参数表/代码）；候选源少；或用户直接给了 URL | `search` 筛高分 → `fetch` ≤3 页；给了 URL 就直接 `fetch` |
-| `deep_think` | **无法在请求前可靠写出最终 query**，或一次搜索后大概率要追问/验证 | `deep-think`；**核对类加 `--effort low`**，多跳/综述用默认 `high` |
+| `text_to_image` | 按描述找图片/海报/配图（以文搜图），要图片链接 | `search --type text_to_image "<描述>" --count 8 --min-score 1.5`；直接给图片链接 |
+| `image_to_image` | 用户给图（URL / 本地文件 / Base64），找同款、相似图或出处（以图搜图） | `search --type image_to_image --image-url/--image-file ... [--query "<辅助词>"] --count 8 --min-score 1.5` |
+| `deep_think` | **无法在请求前可靠写出最终 query**，或一次搜索后大概率要追问/验证；**带图且需多步识别/查证** | `deep-think`；**核对类加 `--effort low`**，多跳/综述用默认 `high`；带图加 `--image-url/--image-file` |
 
 成本硬规则（已固化，不必另算）：
 
 1. **时段**：模型 token 高峰（工作日 09:00–12:00、14:00–18:00 北京时间）是空闲的 2 倍 → 不急的批量活先 `bash scripts/deepseek-search.sh peak` 确认，排到空闲时段；用户在等就别等。
-2. **两本账**：`search`/`fetch` ¥0.005/次（与 `count` 无关，一次多拿）；`deep-think` 搜索免费只计 token，单搜索 ≈¥0.004，**不比 search 贵**——别为省 ¥0.001 纠结选型。
+2. **两本账**：`search`（含文本与图片搜索）/`fetch` ¥0.005/次（与 `count` 无关，一次多拿；文本与图片搜索共用账号 100 QPS）；`deep-think`（含 `--image-*` 按图搜索）搜索免费只计 token，单搜索 ≈¥0.004，**不比 search 贵**——别为省 ¥0.001 纠结选型。
 3. **真正省钱的开关**：不调工具 > 排空闲（−50%）> `--effort low`（−36%）> `--max-tokens` > 多轮用 `chat`（`responses` 贵 3–7 倍）。`--brief` / `--max-answer-chars` / 视图裁剪**只省你的上下文、不省钱**。
 
-升级路径：`only_search` → 摘要不够 `search_and_fetch_once` → 仍不足 `deep_think`。**不要一上来就 deep_think**；一轮 `fetch` ≠ 深度搜索（深度搜索的核心是读完材料后生成新检索意图再搜，该循环在服务端）。
+升级路径：`only_search` → 摘要不够 `search_and_fetch_once` → 仍不足 `deep_think`。**不要一上来就 deep_think**；一轮 `fetch` ≠ 深度搜索（深度搜索的核心是读完材料后生成新检索意图再搜，该循环在服务端）。图片搜索不接 `fetch`（`fetch` 抓网页正文、不抓图）。
 
-`deep_think` 触发信号（命中任一）：多跳串联、来源冲突需交叉验证、综述/对比调研、追踪版本演变、时效+新鲜度判断、第一轮质量差、推理与事实混合、用户显式要求深挖、需要图片搜索、愿以延迟换质量。
+`deep_think` 触发信号（命中任一）：多跳串联、来源冲突需交叉验证、综述/对比调研、追踪版本演变、时效+新鲜度判断、第一轮质量差、推理与事实混合、用户显式要求深挖、带图且需多步解读/查证、愿以延迟换质量。纯找图/以图搜图用 `search --type ...`，别走 `deep_think`。
 
 `rerank_score ≥ 1.5` 为优质（参考信号，非硬规则）：优质 ≥2 且一致 → `only_search`；0 个 → `deep_think`；1 个但要原文 → `search_and_fetch_once`；≥2 但矛盾 → `deep_think`。
 
@@ -40,9 +42,10 @@ description: 使用 DeepSeek 搜索引擎做实时网页搜索、把网页抓成
 ## 命令一览
 
 ```bash
-bash scripts/deepseek-search.sh search "<关键词>" [选项]      # 只拿摘要
+bash scripts/deepseek-search.sh search "<关键词>" [选项]      # 只拿摘要（--type text_to_image 可以文搜图）
+bash scripts/deepseek-search.sh search ["<辅助词>"] --type image_to_image --image-url/--image-file ...  # 以图搜图
 bash scripts/deepseek-search.sh fetch "<URL>" [<URL>…] [选项]  # 抓正文
-bash scripts/deepseek-deep-think.sh "<问题>" [选项]            # 深度思考搜索（方案 A）
+bash scripts/deepseek-deep-think.sh "<问题>" [选项]            # 深度思考搜索（方案 A；可加 --image-*）
 bash scripts/deepseek-peak.sh [选项]                          # 当前是高峰还是空闲（读系统时间）
 # 等价写法：bash scripts/deepseek-search.sh deep-think "<问题>" / bash scripts/deepseek-search.sh peak
 ```
@@ -65,6 +68,29 @@ bash scripts/deepseek-search.sh search "<关键词>" \
 - 上下文紧张用总预算：`--budget 4000`（摘要合计封顶，被压的条目保留标题/URL/元信息并标注）。
 - 读结果：`[1] 标题 (站点 · 日期 · 分数 · authN)` + URL + 摘要。`score ≥ 1.5` 优质，`authN ≥ 3` 极权威。
 - **Summary 已写明答案 → 直接回答，不要 fetch。**
+
+## search --type ...：以文搜图 / 以图搜图
+
+同一个 `/v1/tools/search` 端点，`--type` 切到图片搜索；结果与文本搜索同结构（含 `title`/`url`/`summary`/`rerank_score`/`authority` 等），每条多一个 `image` 对象，展示在 `IMG:` 行。
+
+```bash
+# 以文搜图：按描述找图片
+bash scripts/deepseek-search.sh search "DeepSeek V4 发布海报" --type text_to_image \
+  --count 8 --min-score 1.5
+
+# 以图搜图：三选一给查询图，query 可省略或作为辅助文本
+bash scripts/deepseek-search.sh search "同风格海报" --type image_to_image \
+  --image-url "https://example.com/a.png" --count 8 --min-score 1.5
+bash scripts/deepseek-search.sh search --type image_to_image --image-file ./a.jpg \
+  --region 0.1,0.1,0.9,0.9                     # 只搜图中指定区域（相对坐标 0~1）
+bash scripts/deepseek-search.sh search --type image_to_image --image-base64 "<纯标准Base64>"
+```
+
+- 查询图：JPEG/PNG/GIF（首帧）/WebP，单图 ≤32 MiB，`--image-url` ≤8192 字符，请求体 ≤48 MiB；`--image-base64` 不接受 `data:` 前缀。
+- 图片链接（`--image-link`，默认 `url`）：`url`/`thumbnail_url` 是 DeepSeek 临时链接，**有效期 7 天、无需 API Key、不计费**，过期 410，重搜即可拿新链接；`originurl` 是原站图片地址，可能缺失或不可访问；`none` 不输出图片链接（省 token）；`--full-meta` 显示全部。
+- `--need-content` 时图片搜索的 `content` 是文字/图片分段数组（默认 `false` 为空数组）；`--budget` 只约束摘要，图片链接较长，上下文紧时用 `--image-link none` 或 `--count` 控量。
+- 文本搜索语法（`site:`、`lang:`、`after:`、`--phrase` 等）仅 `type=text` 支持；图片搜索传了会直接报错，不静默忽略。
+- 与文本搜索同价（¥0.005/次、无结果/失败不计费），共用账号 100 QPS；400 `Content Exists Risk` 或图片无效不重试，503 图片预处理繁忙已自动退避重试。
 
 ## fetch：按需精读（一次抓多个）
 
@@ -89,7 +115,13 @@ bash scripts/deepseek-deep-think.sh "<问题>" --stream      # SSE 流式（默�
 bash scripts/deepseek-deep-think.sh "<追问>" \
   --history .cache/deep-think/history.json \
   --save-history .cache/deep-think/history.json            # 多轮
+
+# 带图提问：用户消息带图时服务端可按图搜索（kind=deep_image_search，结果带 image_url）
+bash scripts/deepseek-deep-think.sh "这张图是什么？按图查找出处" --image-url "https://.../a.png"
+bash scripts/deepseek-deep-think.sh "识别并核实这张图" --image-file ./a.jpg --summary
 ```
+
+图片输入三选一：`--image-url` / `--image-base64` / `--image-file`（自动转 base64，≤32 MiB，JPEG/PNG/GIF/WebP）。`--dry-run` 会遮蔽 Base64，不把整段图片数据打进上下文。默认视图仍只有 `answer` + `citations`；要图片链接本身用 `search --type image_to_image`。
 
 常用参数：`--protocol chat|messages|responses`（默认 `chat`）、`--model`（默认 `deepseek-flash`）、`--effort low|high|max`（默认 `high`）、`--converge`（软收敛提示，默认关）、`--max-tokens`、`--max-citations`（默认 8）、`--max-answer-chars`、`--thinking-chars`、`--log`、`--dump-raw`、`--timeout`、`--dry-run`。
 
@@ -125,7 +157,7 @@ bash scripts/deepseek-deep-think.sh "<追问>" \
 - `deepseek_web_search` 不能与其他服务端工具（含 `web_search`、`custom`、`namespace`）同时声明；`allowed_domains` / `blocked_domains` / `user_location` 不支持。
 - 服务端最多约 **20 次**工具调用后作答；**没有限步参数**（20 是硬顶，不是可调项），能调的只有 `--effort` / `--converge` / `--max-tokens`。
 - 不要期望用「继续搜」的追加调用延长检索，也不要对答案不满意就自动重试 deep-think。
-- 图片搜索只能走服务端联网工具（在问题里说明要看图即可），`search` 接口不支持。
+- 图片搜索有两条路：要结构化图片结果与链接 → `search --type text_to_image|image_to_image`（¥0.005/次）；带图做多步识别/查证并带引用作答 → `deep-think --image-*`（服务端 `kind=image_search`/`deep_image_search`，只计 token，`usage.server_tool_use.tool_image_search` 计数）。两种方式服务端工具均不按次计费；`deep-think` 的图片搜索由模型自决（`queries` 为空数组），不能强制。
 - 生成中失败（HTTP 200 但带 `error` / `status: failed`）脚本会打印错误 + usage 并 exit 2；`content_filter` / `length` 不会伪装成功。
 
 ---
@@ -142,6 +174,9 @@ bash scripts/deepseek-deep-think.sh "<追问>" \
 | 401 | 密钥问题：检查 `DeepSeek_API_Key` 或 `DEEPSEEK_API_KEY` |
 | deep-think 400 | 看提示：重复声明 / 与其他工具冲突 / 强制 `tool_choice` / `Content Exists Risk` / 上下文超限 / 用过联网工具不能续写 |
 | deep-think 步数暴涨 | 问题太模糊：缩小范围重问，或用 `--effort low` / `--max-tokens` 限成本 |
+| 图片 400 / `Content Exists Risk` | 查询图无效、格式不支持或未过审核，**不重试**；换图或改问法 |
+| 图片 503 / 413 | 503 图片预处理繁忙（已自动退避）；413 请求体超 48 MiB，换小图或 `--region` 裁剪 |
+| 图片外链 410 / 404 | 临时链接 7 天过期或失效，重跑一次图片搜索获取新链接 |
 | 多数页面读不到 | 如实说明检索受限，给摘要级结论与已知来源 |
 
 退出码：`0` 成功 / `1` 参数或密钥问题 / `2` 接口或网络错误 / `3` 部分 URL 失败（fetch 多 URL，其余可用）。
@@ -152,6 +187,7 @@ bash scripts/deepseek-deep-think.sh "<追问>" \
 
 ## 需要原始细节时
 
-- 联网工具（服务端搜索/深度思考搜索）：https://api-docs.deepseek.com/zh-cn/guides/web_tools
-- 网页搜索与抓取：https://api-docs.deepseek.com/zh-cn/guides/search
+- 联网工具（服务端搜索/图片搜索/深度思考搜索）：https://api-docs.deepseek.com/zh-cn/guides/web_tools
+- 网页搜索与图片搜索（以文搜图/以图搜图）：https://api-docs.deepseek.com/zh-cn/guides/search#image-search
+- Search API Schema：https://api-docs.deepseek.com/zh-cn/api/search.md
 
