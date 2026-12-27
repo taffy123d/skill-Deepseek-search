@@ -6,7 +6,12 @@
 
 ```
 .
-├── SKILL.md                      # skill 入口：路由 / 命令 / 边界规则（agent 自动发现）
+├── SKILL.md                      # skill 入口（常驻必读）：成本决策 / 路由 / 纪律 / 护栏（agent 自动发现）
+├── references/                   # 按需查阅的长尾细节（不随 SKILL.md 常驻）
+│   ├── deep-think.md             # deep-think 参数 / 返回视图 / 多轮协议 / 服务端限制
+│   ├── image-search.md           # 以文搜图 / 以图搜图细节、图片链接与异常
+│   ├── errors.md                 # 完整异常码与边界情况表
+│   └── operations.md             # 命令一览 / search·fetch 执行细节 / 产物位置 / API 文档
 ├── scripts/
 │   ├── deepseek_search.py        # search / fetch 主体实现（Python 3 标准库）
 │   ├── deepseek_deep_think.py    # 深度思考搜索（方案 A，独立实现，不依赖上一个）
